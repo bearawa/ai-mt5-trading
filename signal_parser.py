@@ -1,10 +1,11 @@
 ﻿# -*- coding: utf-8 -*-
 """
 信号解析模块 - 解析和校验 AI 返回的交易信号
-v2: 支持 SMC 结构 + 新 JSON 字段
+v3: 使用固定手数，调整置信度/盈亏比阈值
 """
 
 import logging
+import config
 
 logger = logging.getLogger(__name__)
 
@@ -12,26 +13,20 @@ VALID_ACTIONS = {"BUY", "SELL", "HOLD", "CLOSE"}
 VALID_ENTRY_TYPES = {"market", "limit"}
 VALID_REGIMES = {"trending_up", "trending_down", "ranging", "volatile"}
 VALID_BIASES = {"bullish", "bearish", "neutral"}
-VALID_SESSIONS = {"london", "new_york", "overlap", "asian"}
-VALID_RISK_LEVELS = {"low", "medium", "high"}
 
 
 class SignalParser:
-    """信号解析器 v2"""
+    """信号解析器 v3"""
 
     def __init__(self, symbols):
         self.valid_symbols = set(s.upper() for s in symbols)
+        self.lot_sizes = config.LOT_SIZES
+        self.min_confidence = config.MIN_CONFIDENCE
+        self.min_rr_ratio = config.MIN_RR_RATIO
 
     def parse(self, ai_data):
         """
         解析 AI 返回的 JSON 数据
-        返回: {
-            "market_analysis": {...},
-            "smc_structures": {...},
-            "signals": [valid_signal, ...],
-            "risk_assessment": {...},
-            "errors": [str, ...]
-        }
         """
         result = {
             "market_analysis": {},
@@ -45,16 +40,10 @@ class SignalParser:
             result["errors"].append("AI 返回数据不是有效的字典")
             return result
 
-        # 解析 market_analysis
         result["market_analysis"] = self._parse_market_analysis(ai_data.get("market_analysis", {}))
-
-        # 解析 smc_structures
         result["smc_structures"] = self._parse_smc_structures(ai_data.get("smc_structures", {}))
-
-        # 解析 risk_assessment
         result["risk_assessment"] = self._parse_risk_assessment(ai_data.get("risk_assessment", {}))
 
-        # 解析 signals
         signals = ai_data.get("signals", [])
         if not isinstance(signals, list):
             result["errors"].append("signals 字段不是数组")
@@ -68,22 +57,17 @@ class SignalParser:
         return result
 
     def _parse_market_analysis(self, analysis):
-        """解析市场分析"""
         if not isinstance(analysis, dict):
             return {}
 
         return {
             "regime": self._validate_enum(analysis.get("regime", ""), VALID_REGIMES, "ranging"),
-            "h1_bias": self._validate_enum(analysis.get("h1_bias", ""), VALID_BIASES, "neutral"),
             "m15_structure": str(analysis.get("m15_structure", "")),
             "m5_setup": str(analysis.get("m5_setup", "")),
-            "session": self._validate_enum(analysis.get("session", ""), VALID_SESSIONS, "asian"),
-            "spread_ok": bool(analysis.get("spread_ok", True)),
             "confidence": self._clamp_float(analysis.get("confidence", 0), 0, 1),
         }
 
     def _parse_smc_structures(self, smc):
-        """解析 SMC 结构"""
         if not isinstance(smc, dict):
             return {}
 
@@ -93,7 +77,6 @@ class SignalParser:
             "structure_breaks": [],
         }
 
-        # Order Blocks
         for ob in smc.get("order_blocks", []):
             if isinstance(ob, dict):
                 result["order_blocks"].append({
@@ -103,7 +86,6 @@ class SignalParser:
                     "status": self._validate_enum(ob.get("status", ""), {"fresh", "tested", "invalidated"}, "fresh"),
                 })
 
-        # Fair Value Gaps
         for fvg in smc.get("fair_value_gaps", []):
             if isinstance(fvg, dict):
                 result["fair_value_gaps"].append({
@@ -113,7 +95,6 @@ class SignalParser:
                     "status": self._validate_enum(fvg.get("status", ""), {"open", "filled", "partial"}, "open"),
                 })
 
-        # Structure Breaks
         for brk in smc.get("structure_breaks", []):
             if isinstance(brk, dict):
                 result["structure_breaks"].append({
@@ -126,27 +107,23 @@ class SignalParser:
         return result
 
     def _parse_risk_assessment(self, risk):
-        """解析风险评估"""
         if not isinstance(risk, dict):
             return {}
 
         return {
-            "reversal_risk": self._validate_enum(risk.get("reversal_risk", ""), VALID_RISK_LEVELS, "medium"),
+            "reversal_risk": self._validate_enum(risk.get("reversal_risk", ""), {"low", "medium", "high"}, "medium"),
             "reversal_reasons": self._parse_string_array(risk.get("reversal_reasons", [])),
             "confluence_score": int(self._clamp_float(risk.get("confluence_score", 0), 0, 10)),
-            "htf_alignment": bool(risk.get("htf_alignment", True)),
             "risk_alert": str(risk.get("risk_alert", "")) if risk.get("risk_alert") else None,
         }
 
     def _parse_single_signal(self, sig, index):
-        """解析单个交易信号"""
         prefix = f"Signal[{index}]"
 
         if not isinstance(sig, dict):
             logger.warning("%s: not a valid dict", prefix)
             return None
 
-        # 必需字段检查
         symbol = str(sig.get("symbol", "")).upper().strip()
         action = str(sig.get("action", "")).upper().strip()
 
@@ -220,9 +197,20 @@ class SignalParser:
             return None
 
         # 置信度检查
-        if confidence < 0.6:
-            logger.warning("%s: confidence too low: %.2f", prefix, confidence)
+        if confidence < self.min_confidence:
+            logger.warning("%s: confidence too low: %.2f < %.2f", prefix, confidence, self.min_confidence)
             return None
+
+        # 盈亏比检查（仅当有正盈亏比时检查）
+        if rr_ratio > 0 and rr_ratio < self.min_rr_ratio:
+            logger.warning("%s: rr_ratio too low: %.2f < %.2f", prefix, rr_ratio, self.min_rr_ratio)
+            return None
+
+        # 使用固定手数
+        if symbol in self.lot_sizes:
+            lot_size = self.lot_sizes[symbol]
+        else:
+            logger.warning("%s: %s not in LOT_SIZES, using AI lot %.2f", prefix, symbol, lot_size)
 
         return {
             "symbol": symbol,
@@ -243,14 +231,12 @@ class SignalParser:
 
     @staticmethod
     def _validate_enum(value, valid_set, default):
-        """验证枚举值"""
         if value in valid_set:
             return value
         return default
 
     @staticmethod
     def _to_float(val):
-        """安全转换为 float"""
         try:
             return float(val)
         except (TypeError, ValueError):
@@ -258,7 +244,6 @@ class SignalParser:
 
     @staticmethod
     def _clamp_float(val, min_val, max_val):
-        """将浮点数限制在范围内"""
         try:
             return max(min_val, min(max_val, float(val)))
         except (TypeError, ValueError):
@@ -266,7 +251,6 @@ class SignalParser:
 
     @staticmethod
     def _parse_price_range(val):
-        """解析价格区间 [low, high]"""
         if isinstance(val, list) and len(val) == 2:
             try:
                 return [float(val[0]), float(val[1])]
@@ -276,7 +260,6 @@ class SignalParser:
 
     @staticmethod
     def _parse_string_array(val):
-        """解析字符串数组"""
         if isinstance(val, list):
             return [str(item) for item in val if item]
         return []

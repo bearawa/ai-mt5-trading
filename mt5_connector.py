@@ -1,6 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """
 MT5 数据连接模块 - 负责与 MetaTrader 5 终端通信
+v3: 新增止损止盈自动校正
 """
 
 import MetaTrader5 as mt5
@@ -27,7 +28,6 @@ class MT5Connector:
             logger.error("MT5 初始化失败: %s", mt5.last_error())
             return False
 
-        # 尝试主服务器登录
         authorized = mt5.login(self.login, password=self.password, server=self.server)
         if not authorized and self.server_alt:
             logger.warning("主服务器登录失败，尝试备用服务器: %s", self.server_alt)
@@ -45,14 +45,12 @@ class MT5Connector:
         return True
 
     def disconnect(self):
-        """断开 MT5 连接"""
         if self.connected:
             mt5.shutdown()
             self.connected = False
             logger.info("MT5 已断开连接")
 
     def get_account_info(self):
-        """获取账户信息"""
         if not self.connected:
             return None
         info = mt5.account_info()
@@ -71,7 +69,6 @@ class MT5Connector:
         }
 
     def get_positions(self):
-        """获取当前持仓"""
         if not self.connected:
             return []
         positions = mt5.positions_get()
@@ -97,7 +94,6 @@ class MT5Connector:
         return result
 
     def get_candles(self, symbol, timeframe_name, timeframe_const, count=50):
-        """获取K线数据，返回 DataFrame"""
         if not self.connected:
             return None
         rates = mt5.copy_rates_from_pos(symbol, timeframe_const, 0, count)
@@ -116,7 +112,6 @@ class MT5Connector:
         return df[["time", "Open", "High", "Low", "Close", "Volume"]]
 
     def get_symbol_info(self, symbol):
-        """获取品种信息（点差、最小手数等）"""
         if not self.connected:
             return None
         info = mt5.symbol_info(symbol)
@@ -136,11 +131,46 @@ class MT5Connector:
             "ask": info.ask,
         }
 
+    def _adjust_sl_tp(self, symbol, action, price, sl, tp):
+        """
+        校正止损止盈，确保满足 broker 最小止损距离要求
+        """
+        if sl <= 0 and tp <= 0:
+            return sl, tp
+
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            return sl, tp
+
+        point = info.point
+        digits = info.digits
+
+        # broker 最小止损距离（点数），加额外缓冲
+        stops_level = getattr(info, 'trade_stops_level', 0)
+        min_distance = max(stops_level, 10) * point  # 至少 10 点或 broker 要求
+        # 对高波动品种加额外缓冲
+        buffer = max(info.spread * point * 2, min_distance * 1.5)
+
+        if action == "BUY":
+            if sl > 0 and sl >= price - buffer:
+                sl = round(price - buffer * 1.5, digits)
+                logger.info("%s BUY SL adjusted to %.5f (min distance)", symbol, sl)
+            if tp > 0 and tp <= price + buffer:
+                tp = round(price + buffer * 1.5, digits)
+                logger.info("%s BUY TP adjusted to %.5f (min distance)", symbol, tp)
+        elif action == "SELL":
+            if sl > 0 and sl <= price + buffer:
+                sl = round(price + buffer * 1.5, digits)
+                logger.info("%s SELL SL adjusted to %.5f (min distance)", symbol, sl)
+            if tp > 0 and tp >= price - buffer:
+                tp = round(price - buffer * 1.5, digits)
+                logger.info("%s SELL TP adjusted to %.5f (min distance)", symbol, tp)
+
+        return sl, tp
+
     def send_order(self, symbol, action, volume, sl=0.0, tp=0.0, comment="AI_Signal"):
         """
-        发送交易订单
-        action: "BUY" 或 "SELL"
-        返回订单结果 dict
+        发送交易订单，自动校正 SL/TP 满足 broker 最小距离要求
         """
         if not self.connected:
             return {"success": False, "error": "MT5 未连接"}
@@ -164,6 +194,9 @@ class MT5Connector:
             price = tick.bid
         else:
             return {"success": False, "error": f"无效的交易方向: {action}"}
+
+        # 校正 SL/TP
+        sl, tp = self._adjust_sl_tp(symbol, action, price, sl, tp)
 
         from config import MAX_SLIPPAGE
 
@@ -194,7 +227,6 @@ class MT5Connector:
         return {"success": True, "ticket": result.order, "price": result.price, "volume": result.volume}
 
     def close_position(self, ticket):
-        """平仓指定持仓"""
         if not self.connected:
             return {"success": False, "error": "MT5 未连接"}
 
@@ -240,7 +272,6 @@ class MT5Connector:
         return {"success": True, "profit": pos.profit}
 
     def modify_position(self, ticket, sl=None, tp=None):
-        """修改持仓的止损止盈"""
         if not self.connected:
             return {"success": False, "error": "MT5 未连接"}
 

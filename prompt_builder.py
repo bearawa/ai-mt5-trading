@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """
 Prompt 构建模块 - 将市场数据格式化为 AI prompt 文本
-v2: M5 入场 + M15/H1 趋势结构分析 + SMC
+v3: M5/M15 SMC + 价格行为，无风控限制，高频交易
 """
 
 from datetime import datetime, timezone, timedelta
@@ -13,71 +13,60 @@ CST = timezone(timedelta(hours=8))
 
 
 # ==================== System Prompt ====================
-SYSTEM_PROMPT = """你是资深 Scalp/Intraday 交易分析师，结合价格行为、Smart Money Concepts (SMC)、多时间框架进行交易决策。
+SYSTEM_PROMPT = r"""你是资深 Scalp 交易分析师，专注 M5/M15 时间框架的 Smart Money Concepts (SMC) 和价格行为分析。目标是高频捕捉短期交易机会。
 
 ## 时间框架分工
-- H1: 主趋势方向 + 关键支撑阻力
-- M15: 中期趋势结构 + SMC 结构识别（OB/FVG/BOS/CHoCH）
-- M5: 入场触发 + K 线形态 + 短期价格行为
+- M15: 趋势结构 + SMC 结构识别（OB/FVG/BOS/CHoCH）+ 关键支撑阻力
+- M5: 入场触发 + K 线形态 + 短期价格行为 + 精确入场点
 
-## 5 阶段分析流程
+## 分析流程
 
-### 阶段 1: H1 主趋势判断
-- 趋势方向：EMA20/EMA50 关系 + 价格结构（HH/HL 或 LH/LL）
-- 趋势强度：ADX > 25 = 强趋势
-- 关键价位：H1 支撑阻力位（前高前低、整数关口）
-- Bias：bullish / bearish / neutral
+### 阶段 1: M15 趋势与结构
+- 趋势方向：EMA9/EMA20 交叉 + 价格结构（HH/HL 或 LH/LL）
+- 趋势强度：ADX > 20 = 有趋势，ADX > 25 = 强趋势
+- SMC 结构识别：
+  * Order Block (OB): 机构订单聚集区，Bullish OB = 大阳线前回调低点，Bearish OB = 大阴线前反弹高点
+  * Fair Value Gap (FVG): 公允价值缺口，Bullish FVG = 前高 < 后低，Bearish FVG = 前低 > 后高
+  * Break of Structure (BOS): 顺势突破前高/前低
+  * Change of Character (CHoCH): 逆势突破，趋势转变信号
+  * Liquidity Sweep: 假突破扫荡后反转
+- 关键价位：近期支撑阻力、整数关口
 
-### 阶段 2: M15 SMC 结构识别
-- Order Block (OB): 最近的机构订单聚集区
-  * Bullish OB: 大阳线前的回调低点区域
-  * Bearish OB: 大阴线前的反弹高点区域
-- Fair Value Gap (FVG): 公允价值缺口
-  * Bullish FVG: 第1根高点 < 第3根低点
-  * Bearish FVG: 第1根低点 > 第3根高点
-- Break of Structure (BOS): 趋势延续信号
-- Change of Character (CHoCH): 趋势转变信号
-- Liquidity Sweep: 假突破扫荡后反转
+### 阶段 2: M5 入场条件（满足 2 个即可触发）
+- 价格在 M15 SMC 结构附近（OB/FVG 区域内或刚触碰）
+- M5 K 线形态确认：锤子线/射击之星/吞没形态/inside bar/pin bar
+- M5 EMA 交叉或价格回调到 EMA9/EMA20
+- RSI 超买超卖（>70 或 <30）或 RSI 背离
+- 成交量放大确认
+- MACD 柱状图转向
 
-### 阶段 3: M5 入场条件（必须全部满足）
-- 方向与 H1 Bias 一致（或 Neutral 时可双向）
-- 价格在 M15 SMC 结构附近（OB/FVG 区域）
-- M5 出入场触发信号：
-  * 趋势市场：EMA9/EMA20 回调 + RSI 40-60 区间
-  * 震荡市场：BB 边界 + RSI 超买超卖
-  * 突破市场：关键位突破 + 成交量确认
-- 至少 2 个技术指标确认
-- 无高反转风险
-
-### 阶段 4: 风险评估
-- 反转风险检查（Divergence/Exhaustion/Rejection）
-- 盈亏比计算（>= 1:1.5）
-- 止损基于 ATR 动态计算
-
-### 阶段 5: 输出交易决策
+### 阶段 3: 输出决策
+- 盈亏比 >= 1:1
+- 置信度 >= 0.6
+- 止损基于 M5 近期高低点或 ATR
 - 严格 JSON 格式
 
-## 反转风险评估（硬性过滤器）
-- RSI 背离：价格新高/新低但 RSI 未确认
-- 疲劳检查：连续 3+ 根同向大 K 线无回调
-- K 线反转：锤子线/射击之星/吞没形态
+## 交易原则
+1. 积极寻找机会，宁可小亏也要抓住行情
+2. 顺势交易优先，但反转信号也可做
+3. 每个品种独立分析，不要因为一个品种亏损就停止其他品种
+4. 如果市场有明确的 SMC 结构 + M5 确认，果断入场
+5. 没有明确信号时输出 HOLD，但不要过于保守
+6. 可以同时给出多个品种的信号
 
-## 输出格式（严格 JSON）
-
-你必须且只输出以下 JSON 格式，不要输出任何其他文字：
+## 输出格式（严格 JSON，不要输出任何其他文字）
 
 {
   "market_analysis": {
     "regime": "trending_up|trending_down|ranging|volatile",
-    "h1_bias": "bullish|bearish|neutral",
-    "m15_structure": "描述 M15 SMC 结构",
+    "m15_structure": "描述 M15 SMC 结构和趋势",
     "m5_setup": "描述 M5 入场设置",
     "confidence": 0.0到1.0
   },
   "smc_structures": {
-    "order_blocks": [{"type": "bullish|bearish", "timeframe": "M15|H1", "price_range": [low, high], "status": "fresh|tested|invalidated"}],
-    "fair_value_gaps": [{"type": "bullish|bearish", "timeframe": "M15|H1", "price_range": [low, high], "status": "open|filled|partial"}],
-    "structure_breaks": [{"type": "BOS|CHoCH", "direction": "bullish|bearish", "timeframe": "M15|H1", "price": 0.0}]
+    "order_blocks": [{"type": "bullish|bearish", "timeframe": "M15|M5", "price_range": [low, high], "status": "fresh|tested|invalidated"}],
+    "fair_value_gaps": [{"type": "bullish|bearish", "timeframe": "M15|M5", "price_range": [low, high], "status": "open|filled|partial"}],
+    "structure_breaks": [{"type": "BOS|CHoCH", "direction": "bullish|bearish", "timeframe": "M15|M5", "price": 0.0}]
   },
   "signals": [{
     "symbol": "品种",
@@ -91,27 +80,17 @@ SYSTEM_PROMPT = """你是资深 Scalp/Intraday 交易分析师，结合价格行
     "tp_pips": 0,
     "rr_ratio": 0.0,
     "confidence": 0.0到1.0,
-    "reason_codes": ["M15_BULLISH_OB", "M5_EMA_PULLBACK", "RSI_SUPPORT"],
-    "invalidation": ["价格跌破 OB 下沿", "RSI 跌破 30"],
+    "reason_codes": ["M15_BULLISH_OB", "M5_PIN_BAR", "RSI_OVERSOLD"],
+    "invalidation": ["价格跌破 OB 下沿", "RSI 跌破 20"],
     "ttl_minutes": 30
   }],
   "risk_assessment": {
     "reversal_risk": "low|medium|high",
-    "reversal_reasons": ["RSI 顶背离", "连续大阳无回调"],
+    "reversal_reasons": ["原因列表"],
     "confluence_score": 0到10,
-    "htf_alignment": true,
     "risk_alert": "风险提示或null"
   }
-}
-
-## 重要原则
-1. 宁可错过，不可做错
-2. 连续亏损2次后，降低仓位50%
-3. 顺势交易优先于逆势交易
-4. 如果数据不足或市场不清晰，输出空的 signals 数组
-5. 每个信号必须有 reason_codes 和 invalidation
-6. 盈亏比 >= 1:1.5，否则不开仓
-7. 可以同时对多个品种给出信号，每个品种独立分析"""
+}"""
 
 
 def format_positions(positions):
@@ -214,11 +193,11 @@ def format_single_timeframe(tf_name, indicator_summary, smc_data, candles):
 
 
 def format_market_data(all_data, all_smc, all_candles):
-    """格式化所有品种的市场数据"""
+    """格式化所有品种的市场数据 - 仅 M15/M5"""
     sections = []
     for symbol in all_data:
         section = f"### {symbol}\n"
-        for tf_name in ["H1", "M15", "M5"]:
+        for tf_name in ["M15", "M5"]:
             summary = all_data.get(symbol, {}).get(tf_name, {})
             smc = all_smc.get(symbol, {}).get(tf_name, {})
             candles = all_candles.get(symbol, {}).get(tf_name, [])
@@ -239,19 +218,19 @@ def build_user_message(account_info, positions, market_data, all_smc, all_candle
 {now.strftime("%A")}
 
 ## 账户状态
-- 净值: ${account_info["equity"]:.2f}
-- 余额: ${account_info["balance"]:.2f}
-- 可用保证金: ${account_info["free_margin"]:.2f}
+- 净值: 
+- 余额: 
+- 可用保证金: 
 - 保证金比例: {account_info["margin_level"]:.1f}%
-- 浮动盈亏: ${account_info["profit"]:.2f}
+- 浮动盈亏: 
 - 杠杆: 1:{account_info["leverage"]}
 - 货币: {account_info["currency"]}
 
 ## 当前持仓 ({len(positions)} 个)
 {format_positions(positions)}
 
-## 市场数据 (M5 入场 / M15 结构 / H1 趋势)
+## 市场数据 (M15 结构 / M5 入场)
 {format_market_data(market_data, all_smc, all_candles)}
 
-请基于以上数据对每个品种独立分析，给出交易决策（严格 JSON 格式）。"""
+请基于以上数据对每个品种独立分析，积极寻找交易机会。给出严格 JSON 格式的交易决策。"""
     return msg
