@@ -11,6 +11,7 @@ import time
 import json
 import logging
 from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -18,7 +19,7 @@ import config
 from mt5_connector import MT5Connector
 from indicator import calc_all_indicators, get_indicator_summary, get_smc_summary, get_recent_candles
 from ai_client import MiMoClient
-from prompt_builder import SYSTEM_PROMPT, build_user_message
+from prompt_builder import SYSTEM_PROMPT, build_symbol_user_message
 from signal_parser import SignalParser
 from risk_manager import RiskManager
 from signal_writer import SignalWriter
@@ -74,7 +75,8 @@ def collect_market_data(mt5_conn):
                 smc = get_smc_summary(df_with_indicators)
                 all_smc[symbol][tf_name] = smc
 
-                candles = get_recent_candles(df, count=5)
+                candle_count = config.RECENT_CANDLE_COUNTS.get(tf_name, 5)
+                candles = get_recent_candles(df, count=candle_count)
                 all_candles[symbol][tf_name] = candles
             else:
                 all_data[symbol][tf_name] = {}
@@ -117,6 +119,80 @@ def collect_symbol_infos(mt5_conn):
         if info:
             infos[symbol] = info
     return infos
+
+def analyze_single_symbol(symbol, symbol_data, smc_data, candles, ai_client, parser, lot_size):
+    """
+    单品种独立分析：构建 prompt -> 调 DeepSeek -> 解析信号
+    返回: (symbol, signals_list, error_or_None)
+    """
+    try:
+        user_message = build_symbol_user_message(symbol, symbol_data, smc_data, candles, lot_size)
+
+        success, content, error = ai_client.chat(SYSTEM_PROMPT, user_message)
+        if not success:
+            logger.error("[%s] AI call failed: %s", symbol, error)
+            return symbol, [], error
+
+        logger.info("[%s] AI response: %d chars", symbol, len(content))
+
+        ai_json_ok, ai_data, json_error = ai_client.parse_json_response(content)
+        if not ai_json_ok:
+            logger.error("[%s] JSON parse failed: %s", symbol, json_error)
+            return symbol, [], json_error
+
+        parse_result = parser.parse(ai_data)
+        signals = parse_result.get("signals", [])
+        errors = parse_result.get("errors", [])
+
+        for sig in signals:
+            logger.info("[%s] Signal: %s conf=%.2f RR=%.1f",
+                        symbol, sig.get("action", "?"), sig.get("confidence", 0), sig.get("rr_ratio", 0))
+
+        return symbol, signals, None
+
+    except Exception as e:
+        logger.error("[%s] Analysis exception: %s", symbol, e, exc_info=True)
+        return symbol, [], str(e)
+
+
+def run_parallel_analysis(all_data, all_smc, all_candles, ai_client, parser):
+    """
+    并行分析所有品种，聚合信号
+    """
+    all_signals = []
+    succeeded = 0
+    failed = 0
+
+    with ThreadPoolExecutor(max_workers=config.MAX_PARALLEL_WORKERS) as executor:
+        futures = {}
+        for symbol in config.SYMBOLS:
+            symbol_data = all_data.get(symbol, {})
+            smc_data = all_smc.get(symbol, {})
+            candles = all_candles.get(symbol, {})
+            lot_size = config.LOT_SIZES.get(symbol, 0.1)
+
+            future = executor.submit(
+                analyze_single_symbol,
+                symbol, symbol_data, smc_data, candles,
+                ai_client, parser, lot_size
+            )
+            futures[future] = symbol
+
+        for future in as_completed(futures, timeout=180):
+            symbol = futures[future]
+            try:
+                sym, signals, error = future.result(timeout=5)
+                if error:
+                    failed += 1
+                else:
+                    succeeded += 1
+                    all_signals.extend(signals)
+            except Exception as e:
+                failed += 1
+                logger.error("[%s] Future exception: %s", symbol, e)
+
+    logger.info("Parallel done | %d/%d OK | %d signals", succeeded, succeeded + failed, len(all_signals))
+    return all_signals
 
 
 def check_risk_alerts(account_info, positions, notifier):
@@ -263,71 +339,21 @@ def run_one_cycle(mt5_conn, ai_client, parser, risk_mgr, signal_writer, visual_w
     check_periodic_summary(account_info, positions, notifier)
     check_risk_alerts(account_info, positions, notifier)
 
-    # 2. 构建 Prompt
-    logger.info("[2/6] Building AI prompt...")
-    user_message = build_user_message(account_info, positions, market_data, all_smc, all_candles)
-    logger.info("[2/6] Done | Prompt length: %d chars", len(user_message))
+    # 2. 并行分析所有品种
+    logger.info("[2/4] Parallel AI analysis for %d symbols...", len(config.SYMBOLS))
+    raw_signals = run_parallel_analysis(market_data, all_smc, all_candles, ai_client, parser)
+    logger.info("[2/4] Done | Raw signals: %d", len(raw_signals))
 
-    # 3. 调用 AI
-    logger.info("[3/6] Calling DeepSeek AI...")
-    ai_client.reset_conversation()
-    success, content, error = ai_client.chat(SYSTEM_PROMPT, user_message)
-    if not success:
-        logger.error("AI call failed: %s", error)
-        notifier.send_error(f"AI call failed: {error}")
-        visual_writer.write_visual_data({
-            "system_status": "error",
-            "signal": {},
-            "indicators": {},
-            "smc": {},
-            "account": account_info,
-            "risk": {"level": "high", "drawdown": 0, "consecutive_losses": 0, "daily_pnl": 0},
-        })
-        return
-
-    logger.info("[3/6] Done | AI response: %d chars", len(content))
-
-    # 4. 解析信号
-    logger.info("[4/6] Parsing AI response...")
-    ai_json_ok, ai_data, json_error = ai_client.parse_json_response(content)
-    if not ai_json_ok:
-        logger.error("JSON parse failed: %s", json_error)
-        logger.debug("AI raw response: %s", content[:500])
-        notifier.send_error(f"JSON parse failed: {json_error}")
-        visual_writer.write_visual_data({
-            "system_status": "error",
-            "signal": {},
-            "indicators": {},
-            "smc": {},
-            "account": account_info,
-            "risk": {"level": "high", "drawdown": 0, "consecutive_losses": 0, "daily_pnl": 0},
-        })
-        return
-
-    parse_result = parser.parse(ai_data)
-    market_analysis = parse_result.get("market_analysis", {})
-    risk_assessment = parse_result.get("risk_assessment", {})
-    logger.info("[4/6] Done | Regime: %s | Signals: %d | Errors: %d",
-                market_analysis.get("regime", "?"),
-                len(parse_result["signals"]),
-                len(parse_result["errors"]))
-
-    if risk_assessment.get("risk_alert"):
-        logger.warning("AI risk alert: %s", risk_assessment["risk_alert"])
-
-    if risk_assessment.get("reversal_risk") == "high":
-        logger.warning("High reversal risk: %s", risk_assessment.get("reversal_reasons", []))
-
-    # 5. 风控过滤
-    logger.info("[5/6] Risk filtering...")
+    # 3. 风控过滤
+    logger.info("[3/4] Risk filtering...")
     filtered_signals, filter_reason = risk_mgr.filter_signals(
-        parse_result["signals"], account_info, positions, symbol_infos
+        raw_signals, account_info, positions, symbol_infos
     )
-    logger.info("[5/6] Done | Raw: %d -> Filtered: %d | Reason: %s",
-                len(parse_result["signals"]), len(filtered_signals), filter_reason)
+    logger.info("[3/4] Done | Raw: %d -> Filtered: %d | Reason: %s",
+                len(raw_signals), len(filtered_signals), filter_reason)
 
-    # 6. 写入信号 / 执行交易 / 飞书通知
-    logger.info("[6/6] Output signals...")
+    # 4. 写入信号 / 执行交易 / 飞书通知
+    logger.info("[4/4] Output signals...")
     signal_writer.write_signals(filtered_signals)
 
     # 准备可视化数据 - 使用 M15 数据
@@ -385,17 +411,17 @@ def run_one_cycle(mt5_conn, ai_client, parser, risk_mgr, signal_writer, visual_w
 
     if filtered_signals:
         executed, errors, results = execute_signals(filtered_signals, mt5_conn, risk_mgr, notifier)
-        logger.info("[6/6] Done | Executed: %d | Failed: %d", executed, errors)
+        logger.info("[4/4] Done | Executed: %d | Failed: %d", executed, errors)
 
         for sig in filtered_signals:
-            notifier.send_signal(sig, market_analysis, risk_assessment)
+            notifier.send_signal(sig, {}, {})
 
         failed_results = [r for r in results if not r.get("success")]
         if failed_results:
             error_msgs = [f"{r['symbol']} {r['action']}: {r.get('error', '?')}" for r in failed_results]
             notifier.send_error(f"Order execution failed:\n" + "\n".join(error_msgs))
     else:
-        logger.info("[6/6] Done | No valid signals")
+        logger.info("[4/4] Done | No valid signals")
 
     logger.info("Cycle completed")
 
@@ -404,7 +430,7 @@ def main():
     global peak_equity, last_summary_time
 
     setup_logging()
-    logger.info("AI + MT5 Trading System v3 (M5/M15 SMC) starting")
+    logger.info("AI + MT5 Trading System v4 (Per-Symbol Parallel SMC) starting")
     logger.info("Symbols: %s", ", ".join(config.SYMBOLS))
     logger.info("Timeframes: %s", ", ".join(config.TIMEFRAMES.keys()))
     logger.info("Poll interval: %d seconds", config.POLL_INTERVAL_SECONDS)
@@ -495,3 +521,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+

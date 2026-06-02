@@ -31,6 +31,14 @@ class MiMoClient:
         }
         self.conversation_history = []
 
+        # 使用 Session 显式设置代理，避免 Windows 注册表代理格式问题
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.proxies = {
+            "http": "http://127.0.0.1:7893",
+            "https": "http://127.0.0.1:7893",
+        }
+
     def reset_conversation(self):
         """重置对话历史（每轮交易决策独立）"""
         self.conversation_history = []
@@ -63,7 +71,7 @@ class MiMoClient:
         for attempt in range(1, self.max_retries + 1):
             try:
                 logger.info("AI call attempt %d...", attempt)
-                response = requests.post(
+                response = self.session.post(
                     url,
                     headers=self.headers,
                     json=payload,

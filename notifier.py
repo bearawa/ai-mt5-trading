@@ -23,6 +23,14 @@ class FeishuNotifier:
         self.headers = {"Content-Type": "application/json"}
         self._last_alert_times = {}  # 告警去重：记录每种告警的最后发送时间
 
+        # 使用 Session 显式设置代理，避免 Windows 注册表代理格式问题
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.proxies = {
+            "http": "http://127.0.0.1:7893",
+            "https": "http://127.0.0.1:7893",
+        }
+
     def send_text(self, text):
         """发送纯文本消息"""
         if not self.enabled or not self.webhook_url:
@@ -480,7 +488,7 @@ class FeishuNotifier:
     def _send(self, payload):
         """发送请求到飞书 Webhook"""
         try:
-            response = requests.post(
+            response = self.session.post(
                 self.webhook_url,
                 headers=self.headers,
                 json=payload,

@@ -45,6 +45,9 @@ class SignalParser:
         result["risk_assessment"] = self._parse_risk_assessment(ai_data.get("risk_assessment", {}))
 
         signals = ai_data.get("signals", [])
+        # 容错：单品种场景下 AI 可能返回单个 dict 而非数组
+        if isinstance(signals, dict):
+            signals = [signals]
         if not isinstance(signals, list):
             result["errors"].append("signals 字段不是数组")
             return result
