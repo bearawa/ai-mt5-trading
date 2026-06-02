@@ -1,0 +1,6 @@
+﻿# AI + MT5 自动交易系统依赖
+MetaTrader5>=5.0.45
+pandas>=2.0
+numpy>=1.24
+requests>=2.31
+openai>=2.0
