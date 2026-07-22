@@ -40,7 +40,7 @@ class SignalWriter:
 
         tmp_file = self.signal_file + ".tmp"
         try:
-            with open(tmp_file, "w", newline="", encoding="utf-8") as f:
+            with open(tmp_file, "w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.writer(f)
                 # 表头
                 writer.writerow([
@@ -95,7 +95,7 @@ class SignalWriter:
                 logger.warning("状态文件超过 60 秒未更新")
                 return {"stale": True}
 
-            with open(self.status_file, "r", encoding="utf-8") as f:
+            with open(self.status_file, "r", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
                     return dict(row)
