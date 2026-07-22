@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 AI 客户端模块 - 封装 DeepSeek API 调用（OpenAI 兼容格式）
 v3: 适配 deepseek-reasoner 模型（支持 reasoning_content）

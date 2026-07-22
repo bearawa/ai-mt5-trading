@@ -95,7 +95,7 @@ class VisualDataWriter:
             ]
 
             # 写入文件
-            with open(tmp_file, "w", newline="", encoding="utf-8") as f:
+            with open(tmp_file, "w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.writer(f)
                 writer.writerow(["key", "value"])  # 表头
                 for key, value in rows:
